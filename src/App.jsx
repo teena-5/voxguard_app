@@ -31,6 +31,28 @@ import {
   RefreshCw,
   ExternalLink,
 } from 'lucide-react';
+import {
+  requestGmailToken,
+  revokeGmailToken,
+  getGmailProfile,
+  fetchRecentInbox,
+} from './gmail.js';
+
+const POLL_INTERVAL_MS = 20000;
+const loadJson = (key, fallback) => {
+  try {
+    const raw = localStorage.getItem(key);
+    return raw ? JSON.parse(raw) : fallback;
+  } catch {
+    return fallback;
+  }
+};
+
+// Turns `"Jane Doe" <jane@x.com>` into something that sounds natural when spoken.
+const spokenSender = (from) => {
+  const name = from.replace(/<.*>/, '').replace(/"/g, '').trim();
+  return name || from.replace(/[<>]/g, '');
+};
 
 // --- Built-in Threat Analysis Engine ---
 // Evaluates sender reputation, URL patterns, urgency triggers, and financial/credential harvesting cues
@@ -247,7 +269,12 @@ const INITIAL_LOGS = [
 
 export default function App() {
   // --- Auth & User Profile State ---
-  const [user, setUser] = useState(null);
+  const [user, setUserState] = useState(() => loadJson('vox-user', null));
+  const setUser = (next) => {
+    setUserState(next);
+    if (next) localStorage.setItem('vox-user', JSON.stringify(next));
+    else localStorage.removeItem('vox-user');
+  };
   const [authMode, setAuthMode] = useState('login'); // 'login' | 'signup'
   const [countryCode, setCountryCode] = useState('+91');
   const [phoneInput, setPhoneInput] = useState('');
@@ -479,6 +506,183 @@ export default function App() {
       speakAlert(analysis.voiceSummary);
     }
   };
+
+  // --- Live Gmail Monitoring ---
+  const [clientId, setClientId] = useState(
+    () =>
+      localStorage.getItem('vox-google-client-id') ||
+      import.meta.env.VITE_GOOGLE_CLIENT_ID ||
+      ''
+  );
+  const [gmail, setGmail] = useState({
+    status: 'disconnected', // 'disconnected' | 'connecting' | 'connected' | 'error'
+    email: '',
+    error: '',
+    lastChecked: null,
+  });
+  const [announceSafe, setAnnounceSafe] = useState(true);
+
+  const tokenRef = useRef(null); // { accessToken, expiresAt }
+  const seenIdsRef = useRef(null); // null until the first poll finishes
+  const pollingRef = useRef(false);
+  const speakRef = useRef(speakAlert);
+  speakRef.current = speakAlert;
+  const autoShieldRef = useRef(autoShield);
+  autoShieldRef.current = autoShield;
+  const announceSafeRef = useRef(announceSafe);
+  announceSafeRef.current = announceSafe;
+
+  const showAlert = (entry, ms) => {
+    setActiveAlert(entry);
+    if (bannerTimeoutRef.current) clearTimeout(bannerTimeoutRef.current);
+    bannerTimeoutRef.current = setTimeout(() => setActiveAlert(null), ms);
+  };
+
+  const ensureToken = async () => {
+    const t = tokenRef.current;
+    if (t && t.expiresAt > Date.now()) return t.accessToken;
+    tokenRef.current = await requestGmailToken(clientId, {
+      silent: true,
+      loginHint: user?.email,
+    });
+    return tokenRef.current.accessToken;
+  };
+
+  const pollGmail = async () => {
+    if (pollingRef.current || !tokenRef.current) return;
+    pollingRef.current = true;
+    try {
+      const messages = await fetchRecentInbox(await ensureToken());
+      const firstRun = seenIdsRef.current === null;
+      const seen = seenIdsRef.current || new Set();
+      const fresh = messages.filter((m) => !seen.has(m.id)).reverse();
+      messages.forEach((m) => seen.add(m.id));
+      seenIdsRef.current = seen;
+
+      const entries = fresh.map((m) => {
+        const analysis = analyzeMessageThreat({
+          type: 'Email',
+          sender: m.sender,
+          subject: m.subject,
+          body: m.body,
+        });
+        const who = spokenSender(m.sender);
+        const subj = m.subject ? ` Subject: ${m.subject}.` : '';
+        const voiceSummary =
+          analysis.category === 'Phishing'
+            ? `Critical warning! Phishing email detected from ${who}.${subj} Do not click any links or share credentials.`
+            : analysis.category === 'Spam'
+            ? `Caution! Suspicious spam email from ${who}.${subj} Review carefully before opening.`
+            : `New email from ${who}.${subj} VoxGuard checked it and it looks safe.`;
+        return {
+          id: `gmail-${m.id}`,
+          type: 'Email',
+          sender: m.sender,
+          subject: m.subject,
+          body: m.body,
+          timestamp: new Date(m.date).toLocaleTimeString([], {
+            hour: '2-digit',
+            minute: '2-digit',
+          }),
+          ...analysis,
+          voiceSummary,
+        };
+      });
+
+      if (entries.length) {
+        setLogs((prev) => [...entries.slice().reverse(), ...prev]);
+        // The first poll only loads what's already in the inbox; it never speaks.
+        if (!firstRun && autoShieldRef.current) {
+          const worst =
+            entries.find((e) => e.category === 'Phishing') ||
+            entries.find((e) => e.category === 'Spam') ||
+            entries[entries.length - 1];
+          if (worst.category !== 'Safe' || announceSafeRef.current) {
+            speakRef.current(worst.voiceSummary);
+            showAlert(worst, worst.category === 'Safe' ? 6000 : 12000);
+          }
+        }
+      }
+      setGmail((g) => ({ ...g, status: 'connected', error: '', lastChecked: new Date() }));
+    } catch (err) {
+      if (err.code === 401) tokenRef.current = null;
+      setGmail((g) => ({
+        ...g,
+        status: tokenRef.current ? g.status : 'error',
+        error: err.message,
+      }));
+    } finally {
+      pollingRef.current = false;
+    }
+  };
+
+  const connectGmail = async () => {
+    const id = clientId.trim();
+    if (!id) {
+      setGmail((g) => ({
+        ...g,
+        status: 'error',
+        error: 'Paste your Google OAuth Client ID first (see the steps below).',
+      }));
+      return;
+    }
+    localStorage.setItem('vox-google-client-id', id);
+    setGmail((g) => ({ ...g, status: 'connecting', error: '' }));
+    try {
+      tokenRef.current = await requestGmailToken(id, { loginHint: user?.email });
+      const profile = await getGmailProfile(tokenRef.current.accessToken);
+      seenIdsRef.current = null;
+      setGmail({
+        status: 'connected',
+        email: profile.emailAddress,
+        error: '',
+        lastChecked: null,
+      });
+      speakAlert(
+        `Gmail connected for ${profile.emailAddress}. VoxGuard will now speak alerts for new emails.`,
+        true
+      );
+      pollGmail();
+    } catch (err) {
+      tokenRef.current = null;
+      setGmail({ status: 'error', email: '', error: err.message, lastChecked: null });
+    }
+  };
+
+  const disconnectGmail = () => {
+    revokeGmailToken(tokenRef.current?.accessToken);
+    tokenRef.current = null;
+    seenIdsRef.current = null;
+    setGmail({ status: 'disconnected', email: '', error: '', lastChecked: null });
+  };
+
+  // Poll while connected and the email-sync toggle is on; also re-check when the app returns to the foreground.
+  useEffect(() => {
+    if (gmail.status !== 'connected' || !emailSyncPermission) return;
+    const timer = setInterval(pollGmail, POLL_INTERVAL_MS);
+    const onVisible = () => {
+      if (document.visibilityState === 'visible') pollGmail();
+    };
+    document.addEventListener('visibilitychange', onVisible);
+    return () => {
+      clearInterval(timer);
+      document.removeEventListener('visibilitychange', onVisible);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [gmail.status, emailSyncPermission]);
+
+  // Mobile browsers block speech until the user has touched the page once.
+  useEffect(() => {
+    const unlock = () => {
+      if ('speechSynthesis' in window) {
+        const u = new SpeechSynthesisUtterance(' ');
+        u.volume = 0;
+        window.speechSynthesis.speak(u);
+      }
+    };
+    window.addEventListener('pointerdown', unlock, { once: true });
+    return () => window.removeEventListener('pointerdown', unlock);
+  }, []);
 
   // Stats computation
   const phishingCount = logs.filter((l) => l.category === 'Phishing').length;
@@ -1451,6 +1655,140 @@ export default function App() {
                 </div>
               </div>
 
+              {/* Live Gmail Connection */}
+              <div className="bg-slate-800/40 border border-cyan-500/30 rounded-2xl p-4 space-y-3">
+                <div className="flex items-center justify-between">
+                  <h3 className="text-xs font-bold uppercase tracking-wider text-slate-400 flex items-center gap-1.5">
+                    <Mail className="w-3.5 h-3.5 text-cyan-400" />
+                    <span>Live Gmail Connection</span>
+                  </h3>
+                  <span
+                    className={`text-[10px] font-bold px-2 py-0.5 rounded-full ${
+                      gmail.status === 'connected'
+                        ? 'bg-emerald-500/20 text-emerald-300'
+                        : gmail.status === 'error'
+                        ? 'bg-rose-500/20 text-rose-300'
+                        : 'bg-slate-700 text-slate-300'
+                    }`}
+                  >
+                    {gmail.status === 'connected'
+                      ? 'LIVE'
+                      : gmail.status === 'connecting'
+                      ? 'CONNECTING'
+                      : gmail.status === 'error'
+                      ? 'ERROR'
+                      : 'NOT CONNECTED'}
+                  </span>
+                </div>
+
+                {gmail.status === 'connected' ? (
+                  <>
+                    <p className="text-xs text-slate-300">
+                      Watching <span className="font-semibold text-white">{gmail.email}</span>.
+                      New emails are scanned every {POLL_INTERVAL_MS / 1000}s while this app is open.
+                      {gmail.lastChecked &&
+                        ` Last checked ${gmail.lastChecked.toLocaleTimeString()}.`}
+                    </p>
+                    <div className="flex items-center justify-between">
+                      <div>
+                        <p className="text-xs font-semibold text-white">
+                          Also speak for safe emails
+                        </p>
+                        <p className="text-[11px] text-slate-400">
+                          Handy while testing. Turn off to hear only threats.
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        role="switch"
+                        aria-checked={announceSafe}
+                        aria-label="Also speak for safe emails"
+                        onClick={() => setAnnounceSafe(!announceSafe)}
+                        className={`w-11 h-6 rounded-full p-0.5 transition-colors flex items-center ${
+                          announceSafe
+                            ? 'bg-emerald-500 justify-end'
+                            : 'bg-slate-700 justify-start'
+                        }`}
+                      >
+                        <span className="w-5 h-5 rounded-full bg-white block" />
+                      </button>
+                    </div>
+                    <div className="grid grid-cols-2 gap-2">
+                      <button
+                        type="button"
+                        onClick={pollGmail}
+                        className="py-2.5 rounded-xl bg-cyan-500/15 border border-cyan-500/40 text-cyan-300 font-semibold text-xs flex items-center justify-center gap-1.5"
+                      >
+                        <RefreshCw className="w-3.5 h-3.5" />
+                        <span>Check now</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={disconnectGmail}
+                        className="py-2.5 rounded-xl bg-slate-800 border border-slate-700 text-slate-300 font-semibold text-xs"
+                      >
+                        Disconnect
+                      </button>
+                    </div>
+                  </>
+                ) : (
+                  <>
+                    <label className="block text-xs text-slate-300">
+                      Google OAuth Client ID
+                      <input
+                        type="text"
+                        value={clientId}
+                        onChange={(e) => setClientId(e.target.value)}
+                        placeholder="123456-abc.apps.googleusercontent.com"
+                        autoCapitalize="none"
+                        autoCorrect="off"
+                        spellCheck={false}
+                        className="mt-1 w-full bg-slate-950 border border-slate-800 focus:border-cyan-500 rounded-xl px-3 py-2.5 text-xs text-white placeholder-slate-600 outline-none"
+                      />
+                    </label>
+                    <button
+                      type="button"
+                      onClick={connectGmail}
+                      disabled={gmail.status === 'connecting'}
+                      className="w-full py-3 rounded-xl bg-gradient-to-r from-cyan-500 to-emerald-500 text-slate-950 font-bold text-sm disabled:opacity-60"
+                    >
+                      {gmail.status === 'connecting'
+                        ? 'Waiting for Google...'
+                        : 'Connect Gmail (read-only)'}
+                    </button>
+                    <details className="text-[11px] text-slate-400">
+                      <summary className="cursor-pointer text-slate-300 font-semibold">
+                        How to get a Client ID (one time, free)
+                      </summary>
+                      <ol className="list-decimal pl-4 mt-2 space-y-1 leading-relaxed">
+                        <li>Open console.cloud.google.com and create a project.</li>
+                        <li>APIs &amp; Services &rarr; Library &rarr; enable <b>Gmail API</b>.</li>
+                        <li>
+                          OAuth consent screen &rarr; External &rarr; add your Gmail
+                          address under <b>Test users</b>.
+                        </li>
+                        <li>
+                          Credentials &rarr; Create &rarr; OAuth client ID &rarr;{' '}
+                          <b>Web application</b>.
+                        </li>
+                        <li>
+                          Under <b>Authorized JavaScript origins</b> add this exact
+                          address: <b className="text-slate-200">{window.location.origin}</b>
+                        </li>
+                        <li>Copy the Client ID and paste it above.</li>
+                      </ol>
+                    </details>
+                  </>
+                )}
+
+                {gmail.error && (
+                  <div className="p-2.5 rounded-xl bg-rose-500/15 border border-rose-500/40 text-rose-300 text-xs flex items-start gap-2">
+                    <AlertTriangle className="w-4 h-4 shrink-0" />
+                    <span>{gmail.error}</span>
+                  </div>
+                )}
+              </div>
+
               {/* Auto-Detection Permissions */}
               <div className="bg-slate-800/40 border border-slate-800 rounded-2xl p-4 space-y-3">
                 <h3 className="text-xs font-bold uppercase tracking-wider text-slate-400">
@@ -1463,7 +1801,7 @@ export default function App() {
                       SMS Read & Intercept Access
                     </p>
                     <p className="text-[11px] text-slate-400">
-                      Scan incoming text messages automatically
+                      Phones don&apos;t let web apps read SMS. Use the Scanner tab to paste a text
                     </p>
                   </div>
                   <button
@@ -1482,10 +1820,10 @@ export default function App() {
                 <div className="flex items-center justify-between pt-2 border-t border-slate-800">
                   <div>
                     <p className="text-xs font-semibold text-white">
-                      Email IMAP Real-Time Sync
+                      Live Inbox Monitoring
                     </p>
                     <p className="text-[11px] text-slate-400">
-                      Monitor inbox headers & links on arrival
+                      Scan new Gmail messages while the app is open
                     </p>
                   </div>
                   <button
@@ -1584,6 +1922,7 @@ export default function App() {
                 type="button"
                 onClick={() => {
                   stopSpeaking();
+                  disconnectGmail();
                   setUser(null);
                 }}
                 className="w-full py-3 rounded-xl bg-rose-500/10 hover:bg-rose-500/20 border border-rose-500/30 text-rose-400 font-semibold text-xs flex items-center justify-center gap-2"
