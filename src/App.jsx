@@ -39,6 +39,9 @@ import {
 } from './gmail.js';
 
 const POLL_INTERVAL_MS = 20000;
+// OAuth Client IDs are public identifiers (not secrets), so shipping one as the default is safe.
+const DEFAULT_GOOGLE_CLIENT_ID =
+  '786837799051-qrhehrp7d90evruj7jarv0bv64vmci11.apps.googleusercontent.com';
 const loadJson = (key, fallback) => {
   try {
     const raw = localStorage.getItem(key);
@@ -512,7 +515,7 @@ export default function App() {
     () =>
       localStorage.getItem('vox-google-client-id') ||
       import.meta.env.VITE_GOOGLE_CLIENT_ID ||
-      ''
+      DEFAULT_GOOGLE_CLIENT_ID
   );
   const [gmail, setGmail] = useState({
     status: 'disconnected', // 'disconnected' | 'connecting' | 'connected' | 'error'
