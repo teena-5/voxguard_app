@@ -617,7 +617,7 @@ export default function App() {
   };
 
   const connectGmail = async () => {
-    const id = clientId.trim();
+    const id = clientId.replace(/[\s"'<>]/g, '');
     if (!id) {
       setGmail((g) => ({
         ...g,
@@ -626,6 +626,16 @@ export default function App() {
       }));
       return;
     }
+    if (!/^\d+-[a-z0-9]+\.apps\.googleusercontent\.com$/.test(id)) {
+      setGmail((g) => ({
+        ...g,
+        status: 'error',
+        error:
+          'That does not look like a Client ID. It must look like 123456789-abcdef.apps.googleusercontent.com (not the Client secret or project ID). Use the copy icon in Google Cloud and paste it.',
+      }));
+      return;
+    }
+    setClientId(id);
     localStorage.setItem('vox-google-client-id', id);
     setGmail((g) => ({ ...g, status: 'connecting', error: '' }));
     try {
@@ -1746,6 +1756,19 @@ export default function App() {
                         className="mt-1 w-full bg-slate-950 border border-slate-800 focus:border-cyan-500 rounded-xl px-3 py-2.5 text-xs text-white placeholder-slate-600 outline-none"
                       />
                     </label>
+                    <div className="flex items-center justify-between text-[11px] text-slate-400">
+                      <span>{clientId.replace(/\s/g, '').length} characters</span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          localStorage.removeItem('vox-google-client-id');
+                          setClientId('');
+                        }}
+                        className="text-cyan-400 underline"
+                      >
+                        Clear saved ID
+                      </button>
+                    </div>
                     <button
                       type="button"
                       onClick={connectGmail}
