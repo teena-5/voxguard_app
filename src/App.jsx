@@ -617,7 +617,10 @@ export default function App() {
   };
 
   const connectGmail = async () => {
-    const id = clientId.replace(/[\s"'<>]/g, '');
+    const id = clientId
+      .replace(/[\s"'<>]/g, '')
+      .replace(/^[a-z][a-z0-9+.-]*:\/\//i, '')
+      .replace(/\/.*$/, '');
     if (!id) {
       setGmail((g) => ({
         ...g,
@@ -1748,7 +1751,13 @@ export default function App() {
                       <input
                         type="text"
                         value={clientId}
-                        onChange={(e) => setClientId(e.target.value)}
+                        onChange={(e) =>
+                          setClientId(
+                            e.target.value
+                              .replace(/\s/g, '')
+                              .replace(/^[a-z][a-z0-9+.-]*:\/\//i, '')
+                          )
+                        }
                         placeholder="123456-abc.apps.googleusercontent.com"
                         autoCapitalize="none"
                         autoCorrect="off"
